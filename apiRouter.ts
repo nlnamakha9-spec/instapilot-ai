@@ -3,6 +3,7 @@ import { RequestHandler, Router } from "express";
 import { z } from "zod";
 import { AppConfig } from "../config/env";
 import { AuthenticatedRequest, requirePrimaryAdmin } from "../middleware/auth";
+import { createUserAiRateLimiter } from "../middleware/rateLimit";
 import {
   AssistantToolId,
   PlanCode,
@@ -89,29 +90,12 @@ function handleFeatureError(e: unknown, res: any): boolean {
   return false;
 }
 
-export function buildApiRouter(deps: {
+export function createPublicHealthHandler(deps: {
   config: AppConfig;
-  store: DataStore;
-  authMiddleware: RequestHandler;
-  entitlementService: EntitlementService;
-  subscriptionService: SubscriptionService;
-  discountService: DiscountService;
-  referralService: ReferralService;
-  analyticsService: AnalyticsService;
-  adminService: AdminService;
-  notificationService: NotificationService;
-  instagramService: InstagramService;
   geminiService: GeminiBackendService;
-  automationService: AutomationService;
-  contentPublishingService: ContentPublishingService;
-  adRewardService: AdRewardService;
   storageMode?: "postgres" | "memory";
-}): Router {
-  const router = Router();
-  const adminOnly = requirePrimaryAdmin(deps.config);
-
-  // Health & Public Plans & Store Configuration Status
-  router.get("/health", async (_req, res) => {
+}): RequestHandler {
+  return async (_req, res) => {
     const aiCfg = await deps.geminiService.getRuntimeConfig().catch(() => null);
     res.json({
       ok: true,
@@ -142,7 +126,44 @@ export function buildApiRouter(deps: {
       ),
       activeGeminiModel: aiCfg?.activeModel || deps.config.geminiModel,
     });
+  };
+}
+
+export function buildApiRouter(deps: {
+  config: AppConfig;
+  store: DataStore;
+  authMiddleware: RequestHandler;
+  entitlementService: EntitlementService;
+  subscriptionService: SubscriptionService;
+  discountService: DiscountService;
+  referralService: ReferralService;
+  analyticsService: AnalyticsService;
+  adminService: AdminService;
+  notificationService: NotificationService;
+  instagramService: InstagramService;
+  geminiService: GeminiBackendService;
+  automationService: AutomationService;
+  contentPublishingService: ContentPublishingService;
+  adRewardService: AdRewardService;
+  storageMode?: "postgres" | "memory";
+}): Router {
+  const router = Router();
+  const adminOnly = requirePrimaryAdmin(deps.config);
+  const userAiLimiter = createUserAiRateLimiter({
+    cooldownMs: deps.config.aiUserCooldownMs,
+    windowMs: deps.config.aiUserWindowMs,
+    maxRequests: deps.config.aiUserWindowMaxRequests,
   });
+
+  // Health & Public Plans & Store Configuration Status
+  router.get(
+    "/health",
+    createPublicHealthHandler({
+      config: deps.config,
+      geminiService: deps.geminiService,
+      storageMode: deps.storageMode,
+    })
+  );
 
   router.get("/billing/config", (_req, res) => {
     res.json({
@@ -270,6 +291,16 @@ export function buildApiRouter(deps: {
       const user = req.authUser!;
       const entitlement = await deps.entitlementService.getEffectiveEntitlement(user.id);
       res.json({ user, entitlement });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  router.get("/me/ai-usage-logs", async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const limit = Number(req.query.limit || 50);
+      const logs = await deps.store.listAiUsageLogs(req.authUser!.id, limit);
+      res.json({ logs });
     } catch (e) {
       next(e);
     }
@@ -567,7 +598,7 @@ export function buildApiRouter(deps: {
   );
 
   // --- Server-Side Gemini AI Analysis & Content Studio ---
-  router.post("/ai/analyze-reply", async (req: AuthenticatedRequest, res, next) => {
+  router.post("/ai/analyze-reply", userAiLimiter, async (req: AuthenticatedRequest, res, next) => {
     try {
       const body = z
         .object({
@@ -597,7 +628,7 @@ export function buildApiRouter(deps: {
     }
   });
 
-  router.post("/ai/studio", async (req: AuthenticatedRequest, res, next) => {
+  router.post("/ai/studio", userAiLimiter, async (req: AuthenticatedRequest, res, next) => {
     try {
       const body = z
         .object({
@@ -648,7 +679,7 @@ export function buildApiRouter(deps: {
     }
   });
 
-  router.post("/ai/generate-image", async (req: AuthenticatedRequest, res, next) => {
+  router.post("/ai/generate-image", userAiLimiter, async (req: AuthenticatedRequest, res, next) => {
     try {
       const body = z
         .object({
@@ -734,7 +765,7 @@ export function buildApiRouter(deps: {
       .optional(),
   });
 
-  router.post("/ai/assistant", async (req: AuthenticatedRequest, res, next) => {
+  router.post("/ai/assistant", userAiLimiter, async (req: AuthenticatedRequest, res, next) => {
     try {
       const body = AssistantRequestSchema.parse(req.body || {});
       const result = await deps.geminiService.runCentralAssistant({
@@ -767,7 +798,7 @@ export function buildApiRouter(deps: {
   });
 
   // Streaming progressive response (NDJSON lines: {type:"chunk", text} ... {type:"done", result})
-  router.post("/ai/assistant/stream", async (req: AuthenticatedRequest, res, next) => {
+  router.post("/ai/assistant/stream", userAiLimiter, async (req: AuthenticatedRequest, res, next) => {
     try {
       const body = AssistantRequestSchema.parse(req.body || {});
       const result = await deps.geminiService.runCentralAssistant({
@@ -1490,7 +1521,11 @@ export function buildApiRouter(deps: {
         req.authUser!.id,
         body.adUnitId
       );
-      res.status(201).json(challenge);
+      res.status(201).json({
+        ...challenge,
+        nonce: challenge.challengeNonce,
+        rewardAiCredits: challenge.creditsPerView,
+      });
     } catch (e) {
       if (!handleFeatureError(e, res)) next(e);
     }
@@ -1500,16 +1535,24 @@ export function buildApiRouter(deps: {
     try {
       const body = z
         .object({
-          challengeNonce: z.string().min(16).max(128),
+          challengeNonce: z.string().min(16).max(128).optional(),
+          nonce: z.string().min(16).max(128).optional(),
           ssvTransactionId: z.string().max(200).optional(),
         })
+        .refine((v) => Boolean(v.challengeNonce || v.nonce), {
+          message: "challengeNonce is required.",
+        })
         .parse(req.body);
+      const resolvedNonce = (body.challengeNonce || body.nonce)!;
       const claim = await deps.adRewardService.claimChallenge({
         userId: req.authUser!.id,
-        challengeNonce: body.challengeNonce,
+        challengeNonce: resolvedNonce,
         ssvTransactionId: body.ssvTransactionId,
       });
-      res.json(claim);
+      res.json({
+        ...claim,
+        grantedCredits: claim.creditsGranted,
+      });
     } catch (e) {
       if (!handleFeatureError(e, res)) next(e);
     }
@@ -1853,7 +1896,9 @@ export function buildApiRouter(deps: {
         storage: deps.storageMode || (deps.config.databaseUrl ? "postgres" : "memory"),
         uptimeSeconds: Math.round(process.uptime()),
         metaOAuthConfigured: Boolean(deps.config.metaAppId && deps.config.metaAppSecret),
-        geminiConfigured: Boolean(deps.config.geminiApiKey),
+        geminiConfigured: Boolean(
+          deps.config.geminiApiKey && deps.config.geminiApiKey !== "YOUR_GEMINI_API_KEY"
+        ),
         activeGeminiModel: aiCfg.activeModel,
         myketConfigured: Boolean(deps.config.myketRsaPublicKey || deps.config.myketSandboxMode),
         bazaarConfigured: Boolean(deps.config.bazaarRsaPublicKey || deps.config.bazaarSandboxMode),
@@ -1871,6 +1916,20 @@ export function buildApiRouter(deps: {
     try {
       const errors = await deps.store.listSystemErrorLogs(100);
       res.json({ errors });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  router.get("/admin/ai-usage-logs", adminOnly, async (req, res, next) => {
+    try {
+      const targetUserId =
+        typeof req.query.userId === "string" && req.query.userId.trim()
+          ? req.query.userId.trim()
+          : undefined;
+      const limit = Number(req.query.limit || 100);
+      const logs = await deps.store.listAiUsageLogs(targetUserId, limit);
+      res.json({ logs });
     } catch (e) {
       next(e);
     }
