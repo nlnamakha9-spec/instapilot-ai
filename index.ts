@@ -23,7 +23,7 @@ import { ContentPublishingService } from "./modules/publishing/contentPublishing
 import { ReferralService } from "./modules/referrals/referralService";
 import { SchedulerService } from "./modules/scheduler/schedulerService";
 import { SubscriptionService } from "./modules/subscriptions/subscriptionService";
-import { buildApiRouter } from "./routes/apiRouter";
+import { buildApiRouter, createPublicHealthHandler } from "./routes/apiRouter";
 import { DataStore, InMemoryDataStore } from "./store/dataStore";
 import { PostgresDataStore } from "./store/postgresStore";
 
@@ -113,7 +113,14 @@ app.use(
 app.use(createRateLimiter(config.rateLimitWindowMs, config.rateLimitMaxRequests));
 
 const authMiddleware = createAuthMiddleware(store, config, referralService);
-
+app.get(
+  "/api/v1/health",
+  createPublicHealthHandler({
+    config,
+    geminiService,
+    storageMode: usePostgres ? "postgres" : "memory",
+  })
+);
 app.use(
   "/api/v1",
   buildApiRouter({
